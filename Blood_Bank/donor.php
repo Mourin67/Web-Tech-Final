@@ -2,8 +2,8 @@
 session_start();
 date_default_timezone_set('Asia/Dhaka');
 
-// Temporary demo data for the Donor Dashboard.
-// This is session-based only; no database is connected here.
+
+
 if (!isset($_SESSION['donor_profile'])) {
     $_SESSION['donor_profile'] = [
         'fullName' => 'Jamil Hasan',
