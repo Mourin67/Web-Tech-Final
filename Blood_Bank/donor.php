@@ -1,138 +1,169 @@
 <?php
-session_start();
+require_once 'config.php';
 date_default_timezone_set('Asia/Dhaka');
 
+/* Temporary donor session until the shared login system is connected. */
+if (!isset($_SESSION['donor_id'])) {
+    $stmt = $pdo->prepare("INSERT INTO donor_profiles (full_name, email, phone, address, blood_group) VALUES ('', '', '', '', NULL)");
+    $stmt->execute();
+    $_SESSION['donor_id'] = $pdo->lastInsertId();
+}
+$donorId = (int)$_SESSION['donor_id'];
 
-
-if (!isset($_SESSION['donor_profile'])) {
-    $_SESSION['donor_profile'] = [
-        'fullName' => 'Jamil Hasan',
-        'email' => 'jamil@example.com',
-        'phone' => '01880918122',
-        'address' => 'House 12, Road 5, Dhanmondi, Dhaka',
-        'bloodGroup' => 'O+'
-    ];
+if (empty($_SESSION['donor_csrf_token'])) {
+    $_SESSION['donor_csrf_token'] = bin2hex(random_bytes(32));
 }
 
-if (!isset($_SESSION['donor_history'])) {
-    $_SESSION['donor_history'] = [
-        ['date' => 'Aug 14, 2026', 'bloodType' => 'O+', 'units' => '1 Unit', 'location' => 'Dhaka Medical College Hospital', 'status' => 'Completed'],
-        ['date' => 'May 10, 2026', 'bloodType' => 'O+', 'units' => '1 Unit', 'location' => 'Bangladesh Red Crescent Society', 'status' => 'Completed'],
-        ['date' => 'Jun 12, 2026', 'bloodType' => 'O+', 'units' => '1 Unit', 'location' => 'Central Hospital', 'status' => 'Completed'],
-        ['date' => 'Oct 05, 2026', 'bloodType' => 'O+', 'units' => '1 Unit', 'location' => 'AIUB donor camp', 'status' => 'Completed']
-    ];
-}
-
-if (!isset($_SESSION['donor_total_donations'])) {
-    $_SESSION['donor_total_donations'] = 7;
-}
-
-if (!isset($_SESSION['donor_availability'])) {
-    $_SESSION['donor_availability'] = ['date' => '2026-12-15', 'time' => '10:00 AM'];
-}
-
-if (!isset($_SESSION['donor_notifications'])) {
-    $_SESSION['donor_notifications'] = [
-        ['label' => 'TODAY', 'text' => 'Emergency: O+ blood type needed urgently at City General Hospital. Please share with eligible donors.', 'type' => 'emergency'],
-        ['label' => 'YESTERDAY', 'text' => 'Reminder: Your next donation appointment is scheduled for December 15, 2026 at 10:00 AM.', 'type' => ''],
-        ['label' => '3 DAYS AGO', 'text' => 'Thank You: Your donation of August 14 was processed successfully and dispatched to emergency care.', 'type' => '']
-    ];
-}
-
-$profile = $_SESSION['donor_profile'];
-$availability = $_SESSION['donor_availability'];
-$profileMessage = '';
-$availabilityMessage = '';
-$errors = [];
-
-function donorEscape($value)
-{
+function donorEscape($value) {
     return htmlspecialchars((string)$value, ENT_QUOTES, 'UTF-8');
 }
 
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    if (isset($_POST['saveProfile'])) {
-        $profile = [
-            'fullName' => trim($_POST['fullName'] ?? ''),
-            'email' => trim($_POST['email'] ?? ''),
-            'phone' => trim($_POST['phone'] ?? ''),
-            'address' => trim($_POST['address'] ?? ''),
-            'bloodGroup' => trim($_POST['donorBloodGroup'] ?? 'O+')
-        ];
+$validBloodGroups = ['O+', 'O-', 'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-'];
+$errors = [];
+$profileMessage = $_SESSION['profile_message'] ?? '';
+$availabilityMessage = $_SESSION['availability_message'] ?? '';
+unset($_SESSION['profile_message'], $_SESSION['availability_message']);
 
-        if ($profile['fullName'] === '') {
-            $errors['fullName'] = 'Full name is required.';
-        } elseif (!preg_match('/^[A-Za-z ]+$/', $profile['fullName'])) {
-            $errors['fullName'] = 'Only letters and spaces are allowed.';
-        }
+$profile = ['fullName'=>'', 'email'=>'', 'phone'=>'', 'address'=>'', 'bloodGroup'=>''];
+$availability = ['date'=>'', 'time'=>''];
+$donationHistory = [];
+$notifications = [];
+$totalDonations = 0;
+$pendingBloodGroupChange = false;
 
-        if ($profile['email'] === '') {
-            $errors['email'] = 'Email is required.';
-        } elseif (!filter_var($profile['email'], FILTER_VALIDATE_EMAIL)) {
-            $errors['email'] = 'Invalid email address.';
-        }
+$stmt = $pdo->prepare("SELECT * FROM donor_profiles WHERE donor_id = ?");
+$stmt->execute([$donorId]);
+$row = $stmt->fetch();
 
-        if ($profile['phone'] === '') {
-            $errors['phone'] = 'Phone number is required.';
-        } elseif (!preg_match('/^01[0-9]{9}$/', $profile['phone'])) {
-            $errors['phone'] = 'Phone number must start with 01 and contain 11 digits.';
-        }
+if ($row) {
+    $profile = [
+        'fullName' => $row['full_name'],
+        'email' => $row['email'],
+        'phone' => $row['phone'],
+        'address' => $row['address'],
+        'bloodGroup' => $row['blood_group'] ?? ''
+    ];
+}
 
-        if ($profile['address'] !== '' && strlen($profile['address']) < 10) {
-            $errors['address'] = 'Address must be at least 10 characters.';
-        }
+/* Save donor profile */
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['saveProfile'])) {
+    if (!hash_equals($_SESSION['donor_csrf_token'], $_POST['csrf_token'] ?? '')) exit('Invalid form submission. Please refresh the page.');
+    $name = trim($_POST['fullName'] ?? '');
+    $email = trim($_POST['email'] ?? '');
+    $phone = trim($_POST['phone'] ?? '');
+    $address = trim($_POST['address'] ?? '');
+    $newBloodGroup = $_POST['donorBloodGroup'] ?? '';
 
-        $validBloodGroups = ['O+', 'O-', 'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-'];
-        if (!in_array($profile['bloodGroup'], $validBloodGroups, true)) {
-            $profile['bloodGroup'] = 'O+';
-        }
+    if ($name === '' || !filter_var($email, FILTER_VALIDATE_EMAIL) ||
+        !preg_match('/^01[0-9]{9}$/', $phone) ||
+        !in_array($newBloodGroup, $validBloodGroups, true)) {
+        $errors['fullName'] = 'Please enter valid profile information.';
+    }
 
-        if (empty($errors)) {
-            $_SESSION['donor_profile'] = $profile;
-            $profileMessage = 'Profile saved successfully.';
+    $oldBloodGroup = $profile['bloodGroup'];
+    $changingBloodGroup = ($oldBloodGroup !== '' && $newBloodGroup !== $oldBloodGroup);
+    $uploadName = '';
+
+    if ($changingBloodGroup && empty($errors)) {
+        $check = $pdo->prepare("SELECT request_id FROM blood_group_change_requests WHERE donor_id = ? AND status = 'Pending Approval'");
+        $check->execute([$donorId]);
+
+        if ($check->fetch()) {
+            $errors['bloodGroupDocument'] = 'You already have a request waiting for admin approval.';
+        } elseif (!isset($_FILES['bloodGroupDocument']) || $_FILES['bloodGroupDocument']['error'] !== UPLOAD_ERR_OK) {
+            $errors['bloodGroupDocument'] = 'Please upload a supporting document.';
+        } else {
+            $file = $_FILES['bloodGroupDocument'];
+            $mime = (new finfo(FILEINFO_MIME_TYPE))->file($file['tmp_name']);
+            $types = ['application/pdf'=>'pdf', 'image/jpeg'=>'jpg', 'image/png'=>'png'];
+
+            if ($file['size'] > 5 * 1024 * 1024 || !isset($types[$mime])) {
+                $errors['bloodGroupDocument'] = 'Only PDF, JPG or PNG files up to 5 MB are allowed.';
+            } else {
+                $folder = __DIR__ . '/private_uploads/blood_group_docs/';
+                if (!is_dir($folder)) {
+                    mkdir($folder, 0750, true);
+                }
+                $uploadName = bin2hex(random_bytes(16)) . '.' . $types[$mime];
+                if (!move_uploaded_file($file['tmp_name'], $folder . $uploadName)) {
+                    $errors['bloodGroupDocument'] = 'Could not upload the document. Please try again.';
+                }
+            }
         }
     }
 
-    if (isset($_POST['updateAvailability'])) {
-        $availability = [
-            'date' => trim($_POST['preferredDate'] ?? ''),
-            'time' => strtoupper(trim($_POST['timeSlot'] ?? ''))
-        ];
+    if (empty($errors)) {
+        $update = $pdo->prepare("UPDATE donor_profiles SET full_name=?, email=?, phone=?, address=? WHERE donor_id=?");
+        $update->execute([$name, $email, $phone, $address, $donorId]);
 
-        $selectedDate = DateTime::createFromFormat('Y-m-d', $availability['date']);
-        $today = new DateTime('today');
-
-        if ($availability['date'] === '' || !$selectedDate || $selectedDate->format('Y-m-d') !== $availability['date']) {
-            $errors['preferredDate'] = 'Please select a valid preferred date.';
-        } elseif ($selectedDate < $today) {
-            $errors['preferredDate'] = 'Date cannot be in the past.';
+        if ($oldBloodGroup === '') {
+            $updateGroup = $pdo->prepare("UPDATE donor_profiles SET blood_group=? WHERE donor_id=?");
+            $updateGroup->execute([$newBloodGroup, $donorId]);
+            $_SESSION['profile_message'] = 'Profile saved successfully.';
+        } elseif ($changingBloodGroup) {
+            $insert = $pdo->prepare("INSERT INTO blood_group_change_requests (donor_id, current_blood_group, requested_blood_group, document_path, status) VALUES (?, ?, ?, ?, 'Pending Approval')");
+            $insert->execute([$donorId, $oldBloodGroup, $newBloodGroup, 'private_uploads/blood_group_docs/' . $uploadName]);
+            $_SESSION['profile_message'] = 'Profile saved. Your blood-group change request is waiting for admin approval.';
+        } else {
+            $_SESSION['profile_message'] = 'Profile saved successfully.';
         }
 
-        if ($availability['time'] === '') {
-            $errors['timeSlot'] = 'Please enter a time slot.';
-        } elseif (!preg_match('/^(0?[1-9]|1[0-2]):[0-5][0-9] ?(AM|PM)$/', $availability['time'])) {
-            $errors['timeSlot'] = 'Use this format: 10:00 AM';
-        }
+        header('Location: donor.php');
+        exit;
+    }
 
-        if (empty($errors)) {
-            $_SESSION['donor_availability'] = $availability;
-            $readableDate = date('F j, Y', strtotime($availability['date']));
-            $availabilityMessage = 'Availability updated for ' . $readableDate . ' at ' . $availability['time'] . '.';
-            array_unshift($_SESSION['donor_notifications'], [
-                'label' => 'JUST NOW',
-                'text' => 'Availability updated: You are available to donate on ' . $readableDate . ' at ' . $availability['time'] . '.',
-                'type' => ''
-            ]);
-            $_SESSION['donor_notifications'] = array_slice($_SESSION['donor_notifications'], 0, 5);
-        }
+    $profile = ['fullName'=>$name, 'email'=>$email, 'phone'=>$phone, 'address'=>$address, 'bloodGroup'=>$oldBloodGroup];
+}
+
+/* Save availability */
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['updateAvailability'])) {
+    if (!hash_equals($_SESSION['donor_csrf_token'], $_POST['csrf_token'] ?? '')) exit('Invalid form submission. Please refresh the page.');
+    $date = $_POST['preferredDate'] ?? '';
+    $time = strtoupper(trim($_POST['timeSlot'] ?? ''));
+
+    if ($date === '' || strtotime($date) < strtotime('today') ||
+        !preg_match('/^(0?[1-9]|1[0-2]):[0-5][0-9] ?(AM|PM)$/', $time)) {
+        $errors['preferredDate'] = 'Please enter a valid future date and time (example: 10:00 AM).';
+    } else {
+        $save = $pdo->prepare("INSERT INTO donor_availability (donor_id, preferred_date, preferred_time) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE preferred_date=VALUES(preferred_date), preferred_time=VALUES(preferred_time)");
+        $save->execute([$donorId, $date, $time]);
+        $_SESSION['availability_message'] = 'Availability updated successfully.';
+        header('Location: donor.php');
+        exit;
+    }
+    $availability = ['date'=>$date, 'time'=>$time];
+}
+
+/* Load dashboard information from the database */
+$stmt = $pdo->prepare("SELECT preferred_date, preferred_time FROM donor_availability WHERE donor_id=?");
+$stmt->execute([$donorId]);
+$availableRow = $stmt->fetch();
+if ($availableRow) {
+    $availability = ['date'=>$availableRow['preferred_date'], 'time'=>$availableRow['preferred_time']];
+}
+
+$stmt = $pdo->prepare("SELECT donation_date, blood_group, units, location, status FROM donation_history WHERE donor_id=? ORDER BY donation_date DESC");
+$stmt->execute([$donorId]);
+$donationHistory = $stmt->fetchAll();
+
+foreach ($donationHistory as $donation) {
+    if ($donation['status'] === 'Completed') {
+        $totalDonations += (int)$donation['units'];
     }
 }
 
-$savedProfile = $_SESSION['donor_profile'];
-$savedAvailability = $_SESSION['donor_availability'];
-$nextAppointment = $savedAvailability['date'] !== '' ? date('M d, Y', strtotime($savedAvailability['date'])) : 'Not set';
+$stmt = $pdo->prepare("SELECT label, message, type FROM donor_notifications WHERE donor_id=? ORDER BY created_at DESC LIMIT 10");
+$stmt->execute([$donorId]);
+$notifications = $stmt->fetchAll();
+
+$stmt = $pdo->prepare("SELECT requested_blood_group FROM blood_group_change_requests WHERE donor_id=? AND status='Pending Approval' ORDER BY request_id DESC LIMIT 1");
+$stmt->execute([$donorId]);
+$pendingBloodGroupChange = $stmt->fetch();
+
+$nextAppointment = !empty($availability['date']) ? date('M d, Y', strtotime($availability['date'])) : 'Not set';
 $todayForDateInput = date('Y-m-d');
 ?>
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -157,13 +188,17 @@ $todayForDateInput = date('Y-m-d');
     <div class="container">
         <div class="dashboard-heading">
             <h2>Donor Dashboard</h2>
-            <p id="donorWelcome">Welcome, <?php echo donorEscape($savedProfile['fullName']); ?>! Thank you for saving lives.</p>
+            <p id="donorWelcome">
+                <?php echo $profile['fullName'] !== ''
+                    ? 'Welcome, ' . donorEscape($profile['fullName']) . '! Thank you for saving lives.'
+                    : 'Welcome to the Donor Dashboard.'; ?>
+            </p>
         </div>
 
         <div class="summary-cards">
             <div class="summary-card">
                 <h4>TOTAL DONATIONS</h4>
-                <h2 id="totalDonations"><?php echo donorEscape($_SESSION['donor_total_donations']); ?> Times</h2>
+                <h2 id="totalDonations"><?php echo donorEscape($totalDonations); ?> Times</h2>
             </div>
             <div class="summary-card">
                 <h4>NEXT APPOINTMENT</h4>
@@ -171,7 +206,7 @@ $todayForDateInput = date('Y-m-d');
             </div>
             <div class="summary-card">
                 <h4>MY BLOOD TYPE</h4>
-                <h2 id="myBloodType"><?php echo donorEscape($savedProfile['bloodGroup']); ?></h2>
+                <h2 id="myBloodType"><?php echo donorEscape($profile['bloodGroup'] ?: 'Not set'); ?></h2>
             </div>
         </div>
 
@@ -190,15 +225,19 @@ $todayForDateInput = date('Y-m-d');
                             </tr>
                         </thead>
                         <tbody id="donationHistoryTable">
-                            <?php foreach ($_SESSION['donor_history'] as $donation): ?>
-                                <tr>
-                                    <td><?php echo donorEscape($donation['date']); ?></td>
-                                    <td><?php echo donorEscape($donation['bloodType']); ?></td>
-                                    <td><?php echo donorEscape($donation['units']); ?></td>
-                                    <td><?php echo donorEscape($donation['location']); ?></td>
-                                    <td class="status-completed"><?php echo donorEscape($donation['status']); ?></td>
-                                </tr>
-                            <?php endforeach; ?>
+                            <?php if (empty($donationHistory)): ?>
+                                <tr><td colspan="5">No donation history found.</td></tr>
+                            <?php else: ?>
+                                <?php foreach ($donationHistory as $donation): ?>
+                                    <tr>
+                                        <td><?php echo donorEscape(date('M d, Y', strtotime($donation['donation_date']))); ?></td>
+                                        <td><?php echo donorEscape($donation['blood_group']); ?></td>
+                                        <td><?php echo donorEscape($donation['units']); ?> Unit(s)</td>
+                                        <td><?php echo donorEscape($donation['location']); ?></td>
+                                        <td class="status-completed"><?php echo donorEscape($donation['status']); ?></td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            <?php endif; ?>
                         </tbody>
                     </table>
                 </div>
@@ -206,12 +245,16 @@ $todayForDateInput = date('Y-m-d');
                 <div class="recent-notifications" id="notifications">
                     <h3>Recent System Notifications</h3>
                     <div id="notificationList">
-                        <?php foreach ($_SESSION['donor_notifications'] as $notification): ?>
-                            <div class="notification <?php echo donorEscape($notification['type']); ?>">
-                                <strong><?php echo donorEscape($notification['label']); ?></strong>
-                                <p><?php echo donorEscape($notification['text']); ?></p>
-                            </div>
-                        <?php endforeach; ?>
+                        <?php if (empty($notifications)): ?>
+                            <p>No notifications yet.</p>
+                        <?php else: ?>
+                            <?php foreach ($notifications as $notification): ?>
+                                <div class="notification <?php echo donorEscape($notification['type']); ?>">
+                                    <strong><?php echo donorEscape($notification['label']); ?></strong>
+                                    <p><?php echo donorEscape($notification['message']); ?></p>
+                                </div>
+                            <?php endforeach; ?>
+                        <?php endif; ?>
                     </div>
                 </div>
             </div>
@@ -219,7 +262,8 @@ $todayForDateInput = date('Y-m-d');
             <div class="right-section">
                 <div class="information-box">
                     <h3>My Information</h3>
-                    <form id="profileForm" method="post" action="donor.php" novalidate>
+                    <form id="profileForm" method="post" action="donor.php" enctype="multipart/form-data" novalidate>
+                        <input type="hidden" name="csrf_token" value="<?php echo donorEscape($_SESSION['donor_csrf_token']); ?>">
                         <div class="form-group">
                             <label for="fullName">Full Name</label>
                             <input type="text" id="fullName" name="fullName" placeholder="Your name" value="<?php echo donorEscape($profile['fullName']); ?>" required>
@@ -242,12 +286,23 @@ $todayForDateInput = date('Y-m-d');
                         </div>
                         <div class="form-group">
                             <label for="donorBloodGroup">Blood Group</label>
-                            <select id="donorBloodGroup" name="donorBloodGroup">
-                                <?php foreach (['O+', 'O-', 'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-'] as $group): ?>
+                            <select id="donorBloodGroup" name="donorBloodGroup" required>
+                                <option value="">Select blood group</option>
+                                <?php foreach ($validBloodGroups as $group): ?>
                                     <option value="<?php echo donorEscape($group); ?>" <?php echo $profile['bloodGroup'] === $group ? 'selected' : ''; ?>><?php echo donorEscape($group); ?></option>
                                 <?php endforeach; ?>
                             </select>
                         </div>
+                        <div class="form-group" id="bloodGroupDocumentGroup" style="display:none;">
+                            <label for="bloodGroupDocument">Upload blood-group supporting document (PDF/JPG/PNG, max 5 MB)</label>
+                            <input type="file" id="bloodGroupDocument" name="bloodGroupDocument" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png">
+                            <?php if (isset($errors['bloodGroupDocument'])): ?><small class="error"><?php echo donorEscape($errors['bloodGroupDocument']); ?></small><?php endif; ?>
+                        </div>
+                        <?php if ($pendingBloodGroupChange): ?>
+                            <p class="form-message" role="status">
+                                Blood-group change to <?php echo donorEscape($pendingBloodGroupChange['requested_blood_group']); ?> is awaiting admin approval.
+                            </p>
+                        <?php endif; ?>
                         <button type="submit" name="saveProfile" value="1">Save Profile</button>
                     </form>
                     <p id="profileMessage" class="form-message" role="status"><?php echo donorEscape($profileMessage); ?></p>
@@ -256,6 +311,7 @@ $todayForDateInput = date('Y-m-d');
                 <div class="availability-box">
                     <h3>Set Availability</h3>
                     <form id="availabilityForm" method="post" action="donor.php" novalidate>
+                        <input type="hidden" name="csrf_token" value="<?php echo donorEscape($_SESSION['donor_csrf_token']); ?>">
                         <div class="form-group">
                             <label for="preferredDate">Preferred Date</label>
                             <input type="date" id="preferredDate" name="preferredDate" min="<?php echo donorEscape($todayForDateInput); ?>" value="<?php echo donorEscape($availability['date']); ?>">
@@ -274,6 +330,24 @@ $todayForDateInput = date('Y-m-d');
         </div>
     </div>
 
+    <script>
+    (function () {
+        const bloodGroupSelect = document.getElementById('donorBloodGroup');
+        const documentGroup = document.getElementById('bloodGroupDocumentGroup');
+        const documentInput = document.getElementById('bloodGroupDocument');
+        const originalBloodGroup = <?php echo json_encode($profile['bloodGroup']); ?>;
+        const hasPendingRequest = <?php echo $pendingBloodGroupChange ? 'true' : 'false'; ?>;
+
+        function updateDocumentVisibility() {
+            const changed = originalBloodGroup !== '' && bloodGroupSelect.value !== originalBloodGroup;
+            documentGroup.style.display = changed && !hasPendingRequest ? 'block' : 'none';
+            documentInput.required = changed && !hasPendingRequest;
+        }
+
+        bloodGroupSelect.addEventListener('change', updateDocumentVisibility);
+        updateDocumentVisibility();
+    })();
+    </script>
     <script src="script.js"></script>
 </body>
 </html>
